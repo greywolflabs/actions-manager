@@ -482,8 +482,8 @@ def _add_second_repo(project_id: int, repo_name: str = "alice/repo2"):
 def test_resolve_drift_restore_pr_creates_single_pr(mock_regular, _mock_reusable, db_state):
     """restore_actionsmanager + pr opens exactly one PR in the drifted repo,
     persists the PR record, and moves the workflow to under_review — without
-    500-ing (regression for the create_pull_requests(payload, db, ...) call
-    that dropped the required background_tasks arg).
+    500-ing (regression for an internal create_pull_requests call whose
+    arguments did not match its signature).
     """
     _add_second_repo(db_state["project_id"])  # a repo that must NOT be touched
     mock_regular.return_value = {

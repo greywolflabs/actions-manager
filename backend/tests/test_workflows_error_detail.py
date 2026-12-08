@@ -17,7 +17,7 @@ from sqlalchemy.exc import OperationalError
 import workflows
 from github_api_tracker import RateLimitExceeded
 from main import app
-from models import Account
+from models import Account, Project
 from tests.conftest import TestingSessionLocal
 
 USER = "wf-detail-user"
@@ -51,19 +51,35 @@ def signed_in(authenticate_client):
 
 
 @pytest.fixture
-def task_id():
-    task_id = str(uuid.uuid4())
-    workflows.pr_campaign_tasks[task_id] = {"status": "pending", "repos": {}, "results": {}, "prs_created": 0}
-    yield task_id
-    workflows.pr_campaign_tasks.pop(task_id, None)
+def store(signed_in):
+    holder = TestingSessionLocal()
+    yield workflows._task_store(holder)
+    holder.close()
 
 
-def test_the_async_pr_task_hides_the_exception(task_id, monkeypatch):
+@pytest.fixture
+def task_id(store):
+    # The status route only shows a task to the user who started it (#1606).
+    db = TestingSessionLocal()
+    try:
+        owner = db.query(Account).filter(Account.github_user == USER).one()
+        project = Project(project_name=f"detail-{uuid.uuid4().hex[:8]}", user_id=owner.user_id, project_type="standard")
+        db.add(project)
+        db.commit()
+        project_id = project.project_id
+    finally:
+        db.close()
+    payload = workflows.CreatePullRequestsRequest(project_name="p", async_mode=True)
+    task_id, _status, _joined = workflows._start_or_join_campaign_task(store, project_id, USER, payload, "async")
+    return task_id
+
+
+def test_the_async_pr_task_hides_the_exception(task_id, store, monkeypatch):
     """The UI creates PRs this way, then polls the task for its status."""
     monkeypatch.setattr(workflows, "_get_project_and_token", _raise(_db_error()))
     payload = workflows.CreatePullRequestsRequest(project_name="p", async_mode=True)
 
-    workflows._run_create_pull_requests_async(task_id, payload, USER)
+    workflows._run_create_pull_requests_async(task_id, payload, USER, store)
     resp = client.get(f"/api/create-pull-requests/{task_id}")
 
     assert resp.json()["status"] == "error"
@@ -71,17 +87,38 @@ def test_the_async_pr_task_hides_the_exception(task_id, monkeypatch):
     assert MARKER not in resp.text
 
 
-def test_the_async_pr_task_keeps_an_http_error_written_for_the_user(task_id, monkeypatch):
+def test_the_async_pr_task_keeps_an_http_error_written_for_the_user(task_id, store, monkeypatch):
     """The synchronous path returns this detail too; the UI needs it to act."""
     gate = HTTPException(status_code=400, detail="Preflight validation must pass before creating this PR Campaign.")
     monkeypatch.setattr(workflows, "_get_project_and_token", _raise(gate))
     payload = workflows.CreatePullRequestsRequest(project_name="p", async_mode=True)
 
-    workflows._run_create_pull_requests_async(task_id, payload, USER)
+    workflows._run_create_pull_requests_async(task_id, payload, USER, store)
     resp = client.get(f"/api/create-pull-requests/{task_id}")
 
     assert resp.json()["status"] == "error"
     assert resp.json()["error"] == "Preflight validation must pass before creating this PR Campaign."
+
+
+def test_pull_requests_opened_before_a_failed_save_stay_in_the_task(task_id, store, monkeypatch):
+    """The PRs exist on GitHub even though saving them failed (#1606)."""
+    opened = {"org/app on main": {"status": "pr_created", "pr_url": "https://github.com/org/app/pull/7"}}
+    monkeypatch.setattr(workflows, "_get_project_and_token", lambda *_a, **_k: ("token", object()))
+    monkeypatch.setattr(workflows, "_ensure_preflight_allows_campaign", lambda *_a, **_k: None)
+    monkeypatch.setattr(workflows, "_get_filtered_repo_names", lambda *_a, **_k: ["org/app"])
+    monkeypatch.setattr(workflows, "_build_custom_files_for_delivery", lambda *_a, **_k: [])
+    monkeypatch.setattr(workflows, "_build_codeowners_for_delivery", lambda *_a, **_k: None)
+    monkeypatch.setattr(workflows, "_build_regular_workflow_results", lambda *_a, **_k: (opened, ["ci"]))
+    monkeypatch.setattr(workflows, "_build_reusable_workflow_results", lambda *_a, **_k: ({}, []))
+    monkeypatch.setattr(workflows, "_includes_regular_workflows", lambda *_a, **_k: True)
+    monkeypatch.setattr(workflows, "_save_prs_and_update_status", _raise(_db_error()))
+    payload = workflows.CreatePullRequestsRequest(project_name="p", async_mode=True)
+
+    workflows._run_create_pull_requests_async(task_id, payload, USER, store)
+    task = client.get(f"/api/create-pull-requests/{task_id}").json()
+
+    assert task["status"] == "error"
+    assert task["results"] == opened
 
 
 def test_a_returned_error_dict_hides_the_exception(signed_in, monkeypatch):

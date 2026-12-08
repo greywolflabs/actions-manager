@@ -156,7 +156,7 @@ def _should_restrict_to_public_repos(user: str, db: Session) -> bool:
         return True
 
 
-@router.get("/api/repos", responses=_responses(401, 403))
+@router.get("/api/repos", operation_id="list_repos", responses=_responses(401, 403))
 def get_repos(db: Annotated[Session, Depends(get_db)], account: auth_module.CurrentAccount):
     """Returns the authenticated user's repositories, filtered by account type.
 

@@ -84,6 +84,8 @@ MIGRATION_SCRIPTS = [
     "migrate_add_project_file_kind.py",            # Adds projects.file_kind, the file a Managed Files project manages (#2367)
     # After file_kind, which tells a Managed Files project's CODEOWNERS from the rest.
     "migrate_remove_workflow_project_codeowners.py",  # Deletes CODEOWNERS from Caller and Reusable Workflow Projects (#2367)
+    "migrate_add_auth_session_kind.py",            # Adds kind, scope and label to auth_sessions, for listable, revocable, scoped MCP tokens (#2495)
+    "migrate_add_pr_campaign_tasks.py",            # Stores PR campaign tasks and their request ids in the database (#2494)
     # Must stay last: purges rows orphaned while SQLite foreign keys were
     # disabled, so every table it cleans has to exist by the time it runs.
     "migrate_add_project_workflow_unique.py",      # Enforces one project per workflow (drift hardening PR 4)

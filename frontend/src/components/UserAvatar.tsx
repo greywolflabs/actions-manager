@@ -507,6 +507,15 @@ const UserAvatar: React.FC<UserAvatarProps> = ({
           <span>Backup</span>
         </DropdownMenuItem>
 
+        {/* MCP Access Link: a per-user token, so every role gets it */}
+        <DropdownMenuItem
+          onClick={() => { void navigate('/account/mcp'); }}
+          className="cursor-pointer"
+        >
+          <span className="mr-2">🔌</span>
+          <span>MCP Access</span>
+        </DropdownMenuItem>
+
         {/* Restart the guided tour. Hidden for read-only members for the same
             reason the welcome screen is: they cannot create a project, and the
             write that records progress is rejected for them. */}

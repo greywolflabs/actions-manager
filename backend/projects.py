@@ -1700,7 +1700,7 @@ def _managed_files_fields(db: Session, rows: list) -> dict:
     }
 
 
-@router.get("/projects/")
+@router.get("/projects/", operation_id="list_projects")
 def get_projects(
     db: Annotated[Session, Depends(get_db)],
     account: CurrentAccount,
@@ -2329,7 +2329,7 @@ def _build_project_backup_payload(db: Session, project: Project, exported_by: st
     return payload
 
 
-@router.get("/projects/{project_name}", responses=_responses(401, 403, 404, 409))
+@router.get("/projects/{project_name}", operation_id="get_project", responses=_responses(401, 403, 404, 409))
 def get_project(
     project_name: str,
     github_user: str,

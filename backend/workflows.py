@@ -1,28 +1,31 @@
-from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Request, Depends
 
 import requests
 import base64
 import functools
 import json
+from contextlib import contextmanager
 import numbers
 import re
 import hmac
 import hashlib
 import os
+import threading
+import time
 import uuid
 from datetime import datetime, timezone, timedelta
 import ipaddress
 import contextvars
 from urllib.parse import quote, urlsplit
 from sqlalchemy import or_, func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from config import GITHUB_TIMEOUT_SECONDS
 from database import SessionLocal, get_db
 import auth as auth_module
 from auth import user_tokens, get_github_api_endpoints
-from models import Project, Workflow, ProjectWorkflow, Account, ProjectPullRequest, ProjectPRCampaign, Repo, ProjectRepo, WorkflowVersion, LinkedReusableWorkflow, RepoWorkflowOverride, CustomFile, Codeowners, WorkflowTreeCache, ProjectDisplayOrder
+from models import PrCampaignTask, PrCampaignTaskRequest, Project, Workflow, ProjectWorkflow, Account, ProjectPullRequest, ProjectPRCampaign, Repo, ProjectRepo, WorkflowVersion, LinkedReusableWorkflow, RepoWorkflowOverride, CustomFile, Codeowners, WorkflowTreeCache, ProjectDisplayOrder
 from pydantic import BaseModel, Field, field_validator
 from typing import Annotated, Callable, List, NamedTuple, Optional
 from authorization import PROJECT_DELETING, PROJECT_ROLE_LEVEL, find_project_by_name, project_role
@@ -78,6 +81,9 @@ class CreatePullRequestsRequest(BaseModel):
     # The project's CODEOWNERS goes to every repository in the campaign, as custom files do.
     include_codeowners: bool = False
     async_mode: Optional[bool] = False
+    # Async only: a retry carrying the same id joins the task it started instead
+    # of opening a second set of pull requests (#1606).
+    request_id: Optional[str] = Field(default=None, max_length=100)
     # Bounded here rather than in the UI — this endpoint is reachable directly.
     campaign_name: Optional[str] = Field(default=None, max_length=200)
     campaign_description: Optional[str] = Field(default=None, max_length=2000)
@@ -2871,12 +2877,20 @@ def _update_project_codeowners_status(
         db.rollback()
 
 
-@router.post("/api/save-workflows", responses=_responses(400, 401, 404, 409, 500))
+@router.post("/api/save-workflows", operation_id="save_workflows", responses=_responses(400, 401, 403, 404, 409, 500))
 def save_workflows(
     payload: SaveProjectWorkflowsRequest,
     db: Annotated[Session, Depends(get_db)],
     account: auth_module.CurrentAccount,
 ):
+    """Save workflow drafts to a project you can edit. Nothing is pushed to GitHub.
+
+    Each listed workflow is created, or its YAML replaced if the project already
+    has one of that name. Workflows not listed are left unchanged. To rename one,
+    pass its current name as original_name: on the next deployment its old file
+    is removed from the target repositories. Put reusable workflows
+    (on: workflow_call) in rxworkflows.
+    """
     try:
         github_user = account.github_user
         project = _find_project_by_name(db, github_user, payload.project_name)
@@ -3524,6 +3538,7 @@ def run_project_drift_check(db: Session, user: str, project: Project):
 
 @router.get(
     "/api/projects/{project_id}/drift",
+    operation_id="get_project_drift",
     response_model=ProjectDriftSummary,
     responses={
         401: {"description": NOT_AUTHENTICATED_DETAIL},
@@ -3604,7 +3619,7 @@ def get_project_drift(
     )
 
 
-@router.get("/api/workflows/{workflow_id}/drift", response_model=WorkflowDriftResponse, responses=_responses(401, 403, 404, 409, 500))
+@router.get("/api/workflows/{workflow_id}/drift", operation_id="get_workflow_drift", response_model=WorkflowDriftResponse, responses=_responses(401, 403, 404, 409, 500))
 def get_workflow_drift(
     workflow_id: int,
     db: Annotated[Session, Depends(get_db)],
@@ -3851,11 +3866,6 @@ def _resolve_restore_actionsmanager_drift(db: Session, github_user: str, wf, pro
     _require_pr_delivery(payload.delivery_mode)
     print(f"🔄 Resolving drift for workflow {workflow_id} (restore_actionsmanager, pr): {payload.repo}@{payload.branch}")
     try:
-        # create_pull_requests is a route function whose signature is
-        # (payload, background_tasks, db, ...) - when called directly (not via
-        # FastAPI routing) db has no injected default, so background_tasks must
-        # be supplied positionally and db passed explicitly. async_mode
-        # defaults False, so the BackgroundTasks instance is never used.
         pr_payload = CreatePullRequestsRequest(
             project_name=project.project_name,
             project_id=project.project_id,
@@ -3863,7 +3873,7 @@ def _resolve_restore_actionsmanager_drift(db: Session, github_user: str, wf, pro
             **_campaign_selection([wf]),
         )
         pr_result = create_pull_requests(
-            pr_payload, BackgroundTasks(), db, github_user=github_user
+            pr_payload, db, github_user=github_user
         )
         print("  ✅ PR created for restoring workflow")
         return {
@@ -4044,7 +4054,7 @@ def _bulk_resolve_pr_group(
             **_campaign_selection([wf for _item, wf in group]),
         )
         pr_result = create_pull_requests(
-            pr_payload, BackgroundTasks(), db, github_user=github_user
+            pr_payload, db, github_user=github_user
         )
         pr_results_by_key = pr_result.get("results", {}) if isinstance(pr_result, dict) else {}
         top_level_error = pr_results_by_key.get("error") if isinstance(pr_results_by_key, dict) else None
@@ -4462,11 +4472,8 @@ def _handle_sync_pr_mode(
         selected_repos=[r.repo_name for r in target_repos],
         **_campaign_selection([workflow]),
     )
-    # create_pull_requests is a route function (payload, background_tasks, db,
-    # ...); called directly it needs background_tasks supplied and db passed
-    # explicitly. async_mode defaults False, so BackgroundTasks() is unused.
     pr_result = create_pull_requests(
-        pr_payload, BackgroundTasks(), db, github_user=github_user
+        pr_payload, db, github_user=github_user
     )
 
     if project.pr_state in ("new", "draft", "synced"):
@@ -5402,71 +5409,467 @@ def _lock_codeowners_for_review(db: Session, project_id: int, actionable_results
         db.rollback()
 
 
-pr_campaign_tasks = {}
+CAMPAIGN_ALREADY_RUNNING = "A deployment of this project is already running."
+CAMPAIGN_FAILED = "Error creating pull requests"
+CAMPAIGN_INTERRUPTED = (
+    "The deployment stopped responding (the server restarted or its worker stopped), so its outcome is "
+    "unknown. Pull requests may have been opened: check the repositories on GitHub before deploying again."
+)
+CAMPAIGN_FINISHED_AFTER_RELEASE = (
+    "The deployment stopped responding and was released, then finished: results lists the pull requests "
+    "it opened. Another deployment of this project may have started meanwhile; check the repositories on GitHub."
+)
+_CAMPAIGN_SELECTION_FIELDS = (
+    "selected_repos", "selected_workflows", "selected_reusable_workflows",
+    "selected_custom_file_ids", "include_codeowners", "campaign_name", "campaign_description",
+)
+_CAMPAIGN_TASK_JSON = ("repos", "results")
+_CAMPAIGN_TASK_PUBLIC = ("status", "repos", "results", "prs_created", "project_id", "started_by", "campaign_id", "error")
+# A running campaign beats every 30 seconds; one silent for 10 minutes is
+# released, its outcome unknown. Finished tasks, and with them their request
+# ids, are kept for 30 days (#2494).
+CAMPAIGN_HEARTBEAT_SECONDS = 30
+CAMPAIGN_STALE_AFTER = timedelta(minutes=10)
+CAMPAIGN_TASK_RETENTION = timedelta(days=30)
+# One process's submissions take turns; the unique active_project_id index is
+# what keeps two processes from both starting one.
+_campaign_tasks_lock = threading.Lock()
 
-def _run_create_pull_requests_async(task_id: str, payload: CreatePullRequestsRequest, github_user: str):
-    pr_campaign_tasks[task_id]["status"] = "running"
-    
-    def progress_callback(repo_name: str, step: str, status: str, error: Optional[str] = None):
-        if repo_name not in pr_campaign_tasks[task_id]["repos"]:
-            pr_campaign_tasks[task_id]["repos"][repo_name] = {"step": step, "status": status, "error": error}
-        else:
-            pr_campaign_tasks[task_id]["repos"][repo_name].update({"step": step, "status": status, "error": error})
 
+class CampaignTaskReleased(Exception):
+    """This worker's campaign was released as stalled: it must start no further step."""
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _task_store(db: Session):
+    """Sessions of their own on *db*'s database, for every task write: the
+    campaign's thread outlives the request, and the heartbeat runs beside it."""
+    return sessionmaker(bind=db.get_bind(), autocommit=False, autoflush=False)
+
+
+def _campaign_selection_key(payload: CreatePullRequestsRequest) -> str:
+    """What the campaign delivers, order-insensitive, so a resubmission can be recognised."""
+    values = (getattr(payload, field) for field in _CAMPAIGN_SELECTION_FIELDS)
+    return json.dumps([sorted(value) if isinstance(value, list) else value for value in values])
+
+
+def _stalled_campaign_tasks(db: Session, now: datetime):
+    return db.query(PrCampaignTask).filter(
+        PrCampaignTask.active_project_id.isnot(None),
+        PrCampaignTask.heartbeat_at < now - CAMPAIGN_STALE_AFTER,
+    )
+
+
+def _release_stalled_campaign_tasks(db: Session, now: datetime) -> None:
+    """A running task whose heartbeat stopped belongs to a process that died or hung.
+    Left alone it would hold its project forever. One UPDATE, conditional on the
+    heartbeat still being stale, so a worker that beats in between keeps its task.
+    Its worker, if it ever wakes, finds the task released and stops. It writes
+    only when there is something to release: on SQLite a write waits for the
+    database's one writer, which a running synchronous campaign may be."""
+    if _stalled_campaign_tasks(db, now).first() is None:
+        return
+    _stalled_campaign_tasks(db, now).update(
+        {"status": "error", "error": CAMPAIGN_INTERRUPTED, "active_project_id": None, "finished_at": now},
+        synchronize_session=False)
+
+
+def _prune_finished_campaign_tasks(db: Session, now: datetime) -> None:
+    expired = [task_id for (task_id,) in db.query(PrCampaignTask.task_id).filter(
+        PrCampaignTask.finished_at < now - CAMPAIGN_TASK_RETENTION)]
+    if expired:
+        db.query(PrCampaignTaskRequest).filter(PrCampaignTaskRequest.task_id.in_(expired)).delete(
+            synchronize_session=False)
+        db.query(PrCampaignTask).filter(PrCampaignTask.task_id.in_(expired)).delete(synchronize_session=False)
+
+
+def _expire_campaign_tasks(store) -> None:
+    """Release stalled tasks and drop expired ones, committed on their own so a
+    refused submission does not undo them. Nothing to do writes nothing.
+
+    Best effort: on SQLite a running synchronous campaign may hold the only
+    write lock, and a submission must still get its 409 rather than a lock
+    timeout. Whatever is skipped now is done by the next call.
+    """
     try:
-        with SessionLocal() as db:
+        with store() as db:
+            now = _utcnow()
+            _release_stalled_campaign_tasks(db, now)
+            _prune_finished_campaign_tasks(db, now)
+            db.commit()
+    except OperationalError as e:
+        print(f"⚠️ Campaign task cleanup skipped: {e}")
+
+
+def _task_for_request_id(db: Session, project_id: int, github_user: str, request_id: Optional[str],
+                         selection: str) -> Optional[PrCampaignTask]:
+    if not request_id:
+        return None
+    task = (
+        db.query(PrCampaignTask)
+        .join(PrCampaignTaskRequest, PrCampaignTaskRequest.task_id == PrCampaignTask.task_id)
+        .filter(
+            PrCampaignTaskRequest.project_id == project_id,
+            PrCampaignTaskRequest.started_by == github_user,
+            PrCampaignTaskRequest.request_id == request_id,
+        )
+        .first()
+    )
+    if task is not None and task.selection != selection:
+        raise HTTPException(status_code=409, detail="This request_id was already used for a different deployment.")
+    return task
+
+
+def _campaign_task_to_join(db: Session, project_id: int, github_user: str, request_id: Optional[str],
+                           selection: str, mode: str) -> Optional[PrCampaignTask]:
+    """The task a submission joins instead of starting another (#1606, #2494).
+
+    Every run cuts new branches, so a second submission opens a second pull
+    request in every repository. A retry of the caller's own async request joins
+    its task, whatever its status; so does the same selection resubmitted while
+    it runs. Anything else while the project has a campaign running gets 409:
+    the caller would be told their selection was deployed when it was not. A
+    synchronous campaign answers in its own request, so it is never joined and
+    never joins.
+    """
+    joined = _task_for_request_id(db, project_id, github_user, request_id, selection)
+    if joined is not None:
+        return joined
+    active = db.query(PrCampaignTask).filter(PrCampaignTask.active_project_id == project_id).first()
+    if active is None:
+        return None
+    if mode == "sync" or active.mode == "sync" or active.started_by != github_user or active.selection != selection:
+        raise HTTPException(status_code=409, detail=CAMPAIGN_ALREADY_RUNNING)
+    if request_id:
+        db.add(PrCampaignTaskRequest(task_id=active.task_id, project_id=project_id,
+                                     started_by=github_user, request_id=request_id))
+    return active
+
+
+def _claim_campaign_task(db: Session, project_id: int, github_user: str, request_id: Optional[str],
+                         selection: str, mode: str) -> tuple:
+    joined = _campaign_task_to_join(db, project_id, github_user, request_id, selection, mode)
+    if joined is not None:
+        return joined.task_id, joined.status, True
+    now = _utcnow()
+    task_id = str(uuid.uuid4())
+    status = "queued" if mode == "async" else "running"
+    db.add(PrCampaignTask(
+        task_id=task_id, project_id=project_id, started_by=github_user, mode=mode, status=status,
+        selection=selection, repos="{}", results="{}", prs_created=0, active_project_id=project_id,
+        heartbeat_at=now, created_at=now,
+    ))
+    db.flush()
+    if request_id:
+        db.add(PrCampaignTaskRequest(task_id=task_id, project_id=project_id,
+                                     started_by=github_user, request_id=request_id))
+    return task_id, status, False
+
+
+def _start_or_join_campaign_task(store, project_id: int, github_user: str,
+                                 payload: CreatePullRequestsRequest, mode: str) -> tuple:
+    """(task_id, status, joined): the task to join, or a new one this caller owns.
+
+    The insert can lose a race with another process to the unique
+    active_project_id index (or the request id's). The second try then sees that
+    task and joins it or gets 409; an integrity error it still meets is
+    something else, such as the project deleted meanwhile, and is raised.
+    """
+    selection = _campaign_selection_key(payload)
+    request_id = payload.request_id if mode == "async" else None
+    with _campaign_tasks_lock:
+        _expire_campaign_tasks(store)
+        try:
+            return _claim_in_session(store, project_id, github_user, request_id, selection, mode)
+        except IntegrityError:
+            return _claim_in_session(store, project_id, github_user, request_id, selection, mode)
+
+
+def _claim_in_session(store, project_id: int, github_user: str, request_id: Optional[str],
+                      selection: str, mode: str) -> tuple:
+    with store() as db:
+        try:
+            claimed = _claim_campaign_task(db, project_id, github_user, request_id, selection, mode)
+            db.commit()
+            return claimed
+        except Exception:
+            db.rollback()
+            raise
+
+
+def _write_campaign_task(store, task_id: str, values: dict, held_only: bool) -> bool:
+    """One conditional UPDATE of the task; with *held_only*, only while it is
+    still held (not released or finished). False when nothing matched."""
+    values = {key: json.dumps(value) if key in _CAMPAIGN_TASK_JSON else value for key, value in values.items()}
+    query_filter = [PrCampaignTask.task_id == task_id]
+    if held_only:
+        query_filter.append(PrCampaignTask.active_project_id.isnot(None))
+    with store() as db:
+        updated = db.query(PrCampaignTask).filter(*query_filter).update(values, synchronize_session=False)
+        db.commit()
+    return bool(updated)
+
+
+def _update_campaign_task(store, task_id: str, **fields) -> bool:
+    """Write *fields* to a task this worker still holds, and beat its heartbeat.
+    False once it was released as stalled, or finished."""
+    return _write_campaign_task(store, task_id, {**fields, "heartbeat_at": _utcnow()}, held_only=True)
+
+
+# Waits between tries of a finished campaign's last write while the database is
+# locked. A background campaign keeps trying for most of the 10-minute stale
+# window (about 9.5 minutes); a synchronous one holds its request, so it tries
+# twice and answers anyway.
+CAMPAIGN_FINISH_RETRY_SECONDS = (1, 2, 4, 8, 15, 30, 60, 60, 60, 60, 60, 60, 60)
+CAMPAIGN_SYNC_FINISH_RETRY_SECONDS = (0.5,)
+
+
+def _finish_campaign_task(store, task_id: str, status: str, waits=None, **fields) -> Optional[bool]:
+    """Record how the campaign ended, retrying while the database is locked: the
+    pull requests are open by now, and a lost write would report them as an
+    error or leave the project held. False if it had been released as stalled;
+    None if it could not be written at all, in which case the stale release ends
+    the task as "outcome unknown". Never raises: recording the outcome must not
+    change it."""
+    waits = CAMPAIGN_FINISH_RETRY_SECONDS if waits is None else waits
+    for wait in (*waits, None):
+        try:
+            return _write_campaign_outcome(store, task_id, status, **fields)
+        except SQLAlchemyError as e:
+            print(f"⚠️ Recording the campaign's outcome failed: {e}")
+            if wait is None:
+                return None
+            time.sleep(wait)
+    return None
+
+
+def _write_campaign_outcome(store, task_id: str, status: str, **fields) -> bool:
+    """Write the campaign's end. If it had been released as stalled, the task
+    stays an error and only its results are added, since those pull requests
+    exist on GitHub."""
+    now = _utcnow()
+    finished = {**fields, "status": status, "heartbeat_at": now, "active_project_id": None, "finished_at": now}
+    if _write_campaign_task(store, task_id, finished, held_only=True):
+        return True
+    late = {"error": CAMPAIGN_FINISHED_AFTER_RELEASE} if status == "completed" else {}
+    if "results" in fields:
+        late["results"] = fields["results"]
+    if late:
+        # The release is known now; failing to add to it must not hide that.
+        try:
+            _write_campaign_task(store, task_id, late, held_only=False)
+        except SQLAlchemyError as e:
+            print(f"⚠️ Recording a released campaign's results failed: {e}")
+    return False
+
+
+def _campaign_task_held(store, task_id: str) -> bool:
+    with store() as db:
+        return db.query(PrCampaignTask.task_id).filter(
+            PrCampaignTask.task_id == task_id, PrCampaignTask.active_project_id.isnot(None)).first() is not None
+
+
+class _CampaignProgress:
+    """The progress callback: records each target's step and outcome, and stops
+    the campaign before its next step once the task was released as stalled.
+
+    An async campaign writes them to the task as they come (*live*), on its own
+    sessions. A synchronous one keeps them in memory and only reads the task: its
+    request holds the database's write lock while it delivers, and on SQLite a
+    second connection's write would wait on it. Task writes never break the
+    delivery: one that fails is logged and the campaign carries on.
+    """
+
+    def __init__(self, store, task_id: str, live: bool = True):
+        self.store, self.task_id, self.live = store, task_id, live
+        self.repos, self.results = {}, {}
+
+    def __call__(self, repo_name: str, step: str, status: str, error: Optional[str] = None) -> None:
+        self.repos.setdefault(repo_name, {}).update({"step": step, "status": status, "error": error})
+        held = self._guarded(self._write_progress)
+        # Only before a step: a completion reports work already done on GitHub.
+        if status != "running" or held:
+            return
+        if held is None:
+            # The write failed: read instead, and stop unless the task is confirmed still held.
+            held = self._guarded(lambda: _campaign_task_held(self.store, self.task_id))
+        if not held:
+            raise CampaignTaskReleased(self.task_id)
+
+    def record_result(self, result_key: str, result: dict) -> None:
+        self.results[result_key] = result
+        if self.live:
+            self.save_results()
+
+    def opened(self, results: dict) -> None:
+        # The PRs exist on GitHub now. Recorded before saving them, so a save
+        # that fails still tells the caller which ones were opened.
+        self.results = dict(results)
+        if self.live:
+            self.save_results()
+
+    def save_results(self) -> None:
+        """Kept even once the task was released: these pull requests exist on GitHub."""
+        self._guarded(lambda: _write_campaign_task(self.store, self.task_id, {"results": self.results}, held_only=False))
+
+    def still_held(self) -> bool:
+        """False unless the task is confirmed still held."""
+        return bool(self._guarded(lambda: _campaign_task_held(self.store, self.task_id)))
+
+    def _write_progress(self) -> bool:
+        if self.live:
+            # status too: the start's own write may have been lost to the lock.
+            return _update_campaign_task(self.store, self.task_id, status="running", repos=self.repos)
+        return _campaign_task_held(self.store, self.task_id)
+
+    def start(self) -> bool:
+        """Mark the task running. False if it is no longer held; a lock timeout
+        is not that, so it reads ownership instead of giving the task up."""
+        started = self._guarded(lambda: _update_campaign_task(self.store, self.task_id, status="running"))
+        if started is None:
+            started = self._guarded(lambda: _campaign_task_held(self.store, self.task_id))
+        return bool(started)
+
+    @staticmethod
+    def _guarded(write) -> Optional[bool]:
+        try:
+            return write()
+        except SQLAlchemyError as e:
+            print(f"❌ Could not record campaign progress: {e}")
+            return None
+
+
+@contextmanager
+def _campaign_heartbeat(store, task_id: str):
+    """Beat the task's heartbeat while the campaign runs, on a session of its
+    own, so a long step is not mistaken for a dead worker."""
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(CAMPAIGN_HEARTBEAT_SECONDS):
+            try:
+                if not _update_campaign_task(store, task_id):
+                    return
+            except SQLAlchemyError as e:
+                print(f"❌ Campaign heartbeat failed: {e}")
+
+    threading.Thread(target=beat, name=f"pr-campaign-heartbeat-{task_id}", daemon=True).start()
+    try:
+        yield
+    finally:
+        stop.set()
+
+
+def _deliver_campaign(project: Project, token: str, payload: CreatePullRequestsRequest, db: Session,
+                      github_user: str, progress: _CampaignProgress) -> dict:
+    """Open the campaign's pull requests and record them. Raises HTTPException
+    with a message for the user, CampaignTaskReleased once the task was released."""
+    _ensure_preflight_allows_campaign(project, github_user=github_user, token=token, db=db)
+    repo_names = _get_filtered_repo_names(project, payload.selected_repos, db)
+    headers = {"Accept": ACCEPT_HEADER, "X-GitHub-Api-Version": X_API_VERSION, "Authorization": f"token {token}"}
+    custom_files_for_delivery = _build_custom_files_for_delivery(project, payload, db)
+    codeowners_for_delivery = _build_codeowners_for_delivery(project, payload, db)
+    regular_results, selected_workflow_names = _build_regular_workflow_results(
+        project, payload, repo_names, headers, db, github_user=github_user,
+        progress_callback=progress, custom_files=custom_files_for_delivery,
+        codeowners=codeowners_for_delivery,
+    )
+    reusable_results, selected_reusable_workflow_names = _build_reusable_workflow_results(
+        project, payload, headers, db, github_user=github_user, progress_callback=progress
+    )
+    results = {**regular_results, **reusable_results}
+    if not results:
+        raise HTTPException(status_code=400, detail=NOTHING_SELECTED_FOR_CAMPAIGN)
+    progress.opened(results)
+    # Saved even if the task was released meanwhile: the pull requests exist,
+    # and without their records ActionsManager would not know about them.
+    custom_file_ids = [cf["id"] for cf in custom_files_for_delivery]
+    pr_count, campaign_id = _save_prs_and_update_status(
+        results, project, selected_workflow_names, selected_reusable_workflow_names, db,
+        github_user=github_user, custom_file_ids=custom_file_ids,
+        repo_names=repo_names if _includes_regular_workflows(payload, project, db) else [],
+        campaign_name=payload.campaign_name, campaign_description=payload.campaign_description,
+    )
+    return {"results": results, "prs_created": pr_count, "campaign_id": campaign_id}
+
+
+def _run_create_pull_requests_async(task_id: str, payload: CreatePullRequestsRequest, github_user: str, store):
+    progress = _CampaignProgress(store, task_id)
+    # The heartbeat covers the delivery only: while the outcome is being
+    # recorded, a stale window that keeps moving would hold the project longer.
+    with _campaign_heartbeat(store, task_id):
+        if not progress.start():
+            return
+        ending = _deliver_in_background(task_id, payload, github_user, store, progress)
+    if ending is not None:
+        status, fields = ending
+        _finish_campaign_task(store, task_id, status, **fields)
+
+
+def _deliver_in_background(task_id: str, payload: CreatePullRequestsRequest, github_user: str, store,
+                           progress: _CampaignProgress) -> Optional[tuple]:
+    """(status, fields) to finish the task with; None once it was released."""
+    try:
+        with store() as db:
             token, project = _get_project_and_token(payload, db, github_user=github_user)
-            _ensure_preflight_allows_campaign(project, github_user=github_user, token=token, db=db)
-            repo_names = _get_filtered_repo_names(project, payload.selected_repos, db)
-            headers = {
-                "Accept": ACCEPT_HEADER,
-                "X-GitHub-Api-Version": X_API_VERSION,
-                "Authorization": f"token {token}"
-            }
-            custom_files_for_delivery = _build_custom_files_for_delivery(project, payload, db)
-            codeowners_for_delivery = _build_codeowners_for_delivery(project, payload, db)
-            regular_results, selected_workflow_names = _build_regular_workflow_results(
-                project, payload, repo_names, headers, db, github_user=github_user,
-                progress_callback=progress_callback, custom_files=custom_files_for_delivery,
-                codeowners=codeowners_for_delivery,
-            )
-            reusable_results, selected_reusable_workflow_names = _build_reusable_workflow_results(
-                project, payload, headers, db, github_user=github_user, progress_callback=progress_callback
-            )
-            results = {**regular_results, **reusable_results}
-            if not results:
-                pr_campaign_tasks[task_id]["status"] = "error"
-                pr_campaign_tasks[task_id]["error"] = NOTHING_SELECTED_FOR_CAMPAIGN
-                return
-
-            custom_file_ids = [cf["id"] for cf in custom_files_for_delivery]
-            pr_count, campaign_id = _save_prs_and_update_status(
-                results, project, selected_workflow_names, selected_reusable_workflow_names, db,
-                github_user=github_user, custom_file_ids=custom_file_ids,
-                repo_names=repo_names if _includes_regular_workflows(payload, project, db) else [],
-                campaign_name=payload.campaign_name, campaign_description=payload.campaign_description,
-            )
-
-            pr_campaign_tasks[task_id]["status"] = "completed"
-            pr_campaign_tasks[task_id]["results"] = results
-            pr_campaign_tasks[task_id]["prs_created"] = pr_count
-            pr_campaign_tasks[task_id]["campaign_id"] = campaign_id
+            outcome = _deliver_campaign(project, token, payload, db, github_user, progress)
+    except CampaignTaskReleased:
+        print(f"⚠️ PR campaign {task_id} was released as stalled; stopped before its next step")
+        progress.save_results()
+        return None
     except HTTPException as e:
         # Written for the user, as the synchronous path returns it.
-        pr_campaign_tasks[task_id]["status"] = "error"
-        pr_campaign_tasks[task_id]["error"] = str(e.detail)
+        return "error", {"error": str(e.detail), "results": progress.results}
     except Exception as e:
         print(f"❌ Error in async PR creation: {str(e)}")
         import traceback
         traceback.print_exc()
-        pr_campaign_tasks[task_id]["status"] = "error"
-        pr_campaign_tasks[task_id]["error"] = "Error creating pull requests"
+        return "error", {"error": CAMPAIGN_FAILED, "results": progress.results}
+    return "completed", outcome
+
+
+def _run_create_pull_requests_sync(project: Project, token: str, payload: CreatePullRequestsRequest,
+                                   db: Session, github_user: str) -> dict:
+    """A campaign answered in its request, registered like an async one so
+    neither can start beside the other (#2494)."""
+    # The caller's own writes are kept, so a failure here rolls back only the campaign's.
+    db.commit()
+    store = _task_store(db)
+    task_id, _status, _joined = _start_or_join_campaign_task(store, project.project_id, github_user, payload, "sync")
+    progress = _CampaignProgress(store, task_id, live=False)
+    with _campaign_heartbeat(store, task_id):
+        try:
+            outcome = _deliver_campaign(project, token, payload, db, github_user, progress)
+        except CampaignTaskReleased:
+            db.rollback()
+            progress.save_results()
+            raise HTTPException(status_code=409, detail=CAMPAIGN_INTERRUPTED)
+        except HTTPException as e:
+            db.rollback()
+            _finish_campaign_task(store, task_id, "error", CAMPAIGN_SYNC_FINISH_RETRY_SECONDS,
+                                  error=str(e.detail), results=progress.results)
+            raise
+        except Exception as e:
+            print(f"❌ Error creating pull requests: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            db.rollback()
+            _finish_campaign_task(store, task_id, "error", CAMPAIGN_SYNC_FINISH_RETRY_SECONDS,
+                                  error=CAMPAIGN_FAILED, results=progress.results)
+            raise HTTPException(status_code=500, detail=CAMPAIGN_FAILED)
+    # None: delivered, but the task could not be written; the answer is still success.
+    if _finish_campaign_task(store, task_id, "completed", CAMPAIGN_SYNC_FINISH_RETRY_SECONDS, **outcome) is False:
+        raise HTTPException(status_code=409, detail=CAMPAIGN_FINISHED_AFTER_RELEASE)
+    return {"message": "Pull requests created successfully", **outcome}
 
 
 @router.post("/api/create-pull-requests", responses=_responses(400, 401, 403, 404, 409, 500))
 def create_pull_requests_route(
     payload: CreatePullRequestsRequest,
-    background_tasks: BackgroundTasks,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     account: auth_module.CurrentAccount,
 ):
@@ -5476,12 +5879,27 @@ def create_pull_requests_route(
     Supports both regular workflows (per-repo PRs) and reusable workflows
     (PR against the dedicated am-reuseable-workflow repository).
     """
-    return create_pull_requests(payload, background_tasks, db, github_user=account.github_user)
+    if auth_module.is_mcp_token_request(request):
+        _refuse_beyond_mcp_deploy(payload)
+    return create_pull_requests(payload, db, github_user=account.github_user)
+
+
+def _refuse_beyond_mcp_deploy(payload: CreatePullRequestsRequest) -> None:
+    """An MCP token deploys what deploy_workflows sends and no more (#2495), even
+    when it calls this route directly: workflows only, in the background, with a
+    request_id so a retry joins its deployment. selected_custom_file_ids=None
+    means every changed custom file, so only an explicit empty list leaves them out."""
+    if (payload.async_mode is not True or payload.selected_custom_file_ids != []
+            or payload.include_codeowners or not (payload.request_id or "").strip()):
+        raise HTTPException(
+            status_code=403,
+            detail="An MCP token deploys workflows only, in the background: async_mode true, "
+            "selected_custom_file_ids [], include_codeowners false and a request_id.",
+        )
 
 
 def create_pull_requests(
     payload: CreatePullRequestsRequest,
-    background_tasks: BackgroundTasks,
     db: Session,
     *,
     github_user: str,
@@ -5501,64 +5919,43 @@ def create_pull_requests(
     # read-only member gets a 403 rather than a task id that fails out of sight.
     _require_project_editor(db, github_user, project)
 
-    if payload.async_mode:
-        task_id = str(uuid.uuid4())
-        pr_campaign_tasks[task_id] = {
-            "status": "queued",
-            "repos": {},
-            "results": {},
-            "prs_created": 0
-        }
-        background_tasks.add_task(_run_create_pull_requests_async, task_id, payload, github_user)
-        return {"task_id": task_id, "status": "running"}
-
-    try:
-        _ensure_preflight_allows_campaign(project, github_user=github_user, token=token, db=db)
-        repo_names = _get_filtered_repo_names(project, payload.selected_repos, db)
-        headers = {
-            "Accept": ACCEPT_HEADER,
-            "X-GitHub-Api-Version": X_API_VERSION,
-            "Authorization": f"token {token}"
-        }
-        custom_files_for_delivery = _build_custom_files_for_delivery(project, payload, db)
-        codeowners_for_delivery = _build_codeowners_for_delivery(project, payload, db)
-        regular_results, selected_workflow_names = _build_regular_workflow_results(
-            project, payload, repo_names, headers, db, github_user=github_user,
-            custom_files=custom_files_for_delivery, codeowners=codeowners_for_delivery,
-        )
-        reusable_results, selected_reusable_workflow_names = _build_reusable_workflow_results(
-            project, payload, headers, db, github_user=github_user
-        )
-        results = {**regular_results, **reusable_results}
-        if not results:
-            raise HTTPException(status_code=400, detail=NOTHING_SELECTED_FOR_CAMPAIGN)
-        custom_file_ids = [cf["id"] for cf in custom_files_for_delivery]
-        pr_count, campaign_id = _save_prs_and_update_status(
-            results, project, selected_workflow_names, selected_reusable_workflow_names, db,
-            github_user=github_user, custom_file_ids=custom_file_ids,
-            repo_names=repo_names if _includes_regular_workflows(payload, project, db) else [],
-            campaign_name=payload.campaign_name, campaign_description=payload.campaign_description,
-        )
-        return {
-            "message": "Pull requests created successfully",
-            "results": results,
-            "prs_created": pr_count,
-            "campaign_id": campaign_id,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"❌ Error creating pull requests: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail="Error creating pull requests")
+    if not payload.async_mode:
+        return _run_create_pull_requests_sync(project, token, payload, db, github_user)
+    store = _task_store(db)
+    task_id, status, joined = _start_or_join_campaign_task(store, project.project_id, github_user, payload, "async")
+    if joined:
+        return {"task_id": task_id, "status": status, "joined_existing": True}
+    # Not a BackgroundTask: an in-process caller (the MCP deploy tool) waits
+    # for those to finish, which would hold it open for the whole campaign.
+    threading.Thread(
+        target=_run_create_pull_requests_async, args=(task_id, payload, github_user, store),
+        name=f"pr-campaign-{task_id}", daemon=True,
+    ).start()
+    return {"task_id": task_id, "status": "running"}
 
 
-@router.get("/api/create-pull-requests/{task_id}", responses=_responses(404))
-def get_create_pull_requests_status(task_id: str):
-    if task_id not in pr_campaign_tasks:
+def _public_campaign_task(task: PrCampaignTask) -> dict:
+    public = {key: getattr(task, key) for key in _CAMPAIGN_TASK_PUBLIC}
+    for key in _CAMPAIGN_TASK_JSON:
+        public[key] = json.loads(public[key] or "{}")
+    return public
+
+
+@router.get("/api/create-pull-requests/{task_id}", responses=_responses(401, 404))
+def get_create_pull_requests_status(
+    task_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    account: auth_module.CurrentAccount,
+):
+    # Its worker may be gone, or it may be past keeping: say so now rather than
+    # leave the caller polling.
+    _expire_campaign_tasks(_task_store(db))
+    task = db.get(PrCampaignTask, task_id)
+    # Someone else's task is reported as missing: it lists their repositories and PRs.
+    if task is None or task.started_by != account.github_user:
         raise HTTPException(status_code=404, detail="Task not found")
-    return pr_campaign_tasks[task_id]
+    db.refresh(task)
+    return _public_campaign_task(task)
 
 @router.post("/api/run-preflight-validation", responses=_responses(400, 401, 403, 404, 409, 500))
 def run_preflight_validation(
@@ -10095,6 +10492,21 @@ class _DeliveryRun:
         if self.progress_callback:
             self.progress_callback(result_key, step, status, *error)
 
+    def still_held(self) -> bool:
+        """Whether this run may still change GitHub. A campaign task released as
+        stalled may have a replacement working on the same AM branch."""
+        check = getattr(self.progress_callback, "still_held", None)
+        return check() if check else True
+
+    def record(self, result_key: str, result: dict) -> None:
+        """Keep a target's outcome, and hand it to a callback that records
+        outcomes as they come (a campaign task), so a run stopped part-way
+        still shows the pull requests it opened (#2494)."""
+        self.results[result_key] = result
+        record_result = getattr(self.progress_callback, "record_result", None)
+        if record_result:
+            record_result(result_key, result)
+
     def finish(self) -> dict:
         _stamp_target_metadata(self.results, self.base_commits, self.protection)
         return self.results
@@ -10129,7 +10541,7 @@ def _cut_am_branch(target: _DeliveryTarget, result_key: str, run: _DeliveryRun) 
         # target this campaign never reached. Skips a wasted call too.
         run.protection[result_key] = {"status": "unknown", "error": error_msg}
         print(f"❌ Failed to create/get AM branch: {error_msg}")
-        run.results[result_key] = {"status": "error", "error": error_msg}
+        run.record(result_key, {"status": "error", "error": error_msg})
         run.progress(result_key, PROGRESS_CREATING_BRANCH, "error", error_msg)
         return None, False
     print(f"{'✅ Created' if branch_created else '📌 Using existing'} AM branch: {am_branch}")
@@ -10159,7 +10571,7 @@ def _nothing_delivered(target: _DeliveryTarget, am_branch: str, branch_created: 
     # _create_or_get_am_branch also returns a pre-existing branch (a 422
     # "already exists"), and that one may carry an open PR whose work deleting
     # the ref would close.
-    if branch_created:
+    if branch_created and run.still_held():
         _delete_actions_manager_branch(target.owner, target.repo, am_branch, target.branch, run.user)
     result = {"status": "error", "error": nothing_committed, "workflow_errors": workflow_errors}
     if files is not None:
@@ -10191,7 +10603,7 @@ def _deliver_to_target(target: _DeliveryTarget, commit: Callable, run: _Delivery
     delivery = commit(target, am_branch)
     delivery["deliveries"] = _record_absent_removals(run.db, delivery["deliveries"], target.repo_name, target.branch)
     if not _committed_anything(delivery):
-        run.results[result_key] = _nothing_delivered(target, am_branch, branch_created, delivery, run, result_key)
+        run.record(result_key, _nothing_delivered(target, am_branch, branch_created, delivery, run, result_key))
         return
     run.progress(result_key, PROGRESS_OPENING_PR, "running")
     result = _finalize_pr_result(
@@ -10208,7 +10620,7 @@ def _deliver_to_target(target: _DeliveryTarget, commit: Callable, run: _Delivery
         result = _nothing_delivered(
             target, am_branch, branch_created, {**delivery, "workflows_committed": []}, run, result_key,
         )
-    run.results[result_key] = result
+    run.record(result_key, result)
 
 
 def _holds_everything_already(result: dict) -> bool:
@@ -10471,7 +10883,7 @@ def update_project_files(
     # all of the project's, which is what a campaign does with no selection.
     if not repo_names and _includes_regular_workflows(campaign, project, db):
         return {"error": _ERR_NO_PROJECT_REPOS_SELECTED, "status": 400, "skipped_repos": skipped_repos}
-    outcome = create_pull_requests(campaign, BackgroundTasks(), db, github_user=user)
+    outcome = create_pull_requests(campaign, db, github_user=user)
     return {"message": "✅ All workflows updated", "results": outcome["results"],
             "skipped_repos": skipped_repos}
 

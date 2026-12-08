@@ -48,6 +48,7 @@ ActionsManager is in a free, self-hosted beta. See the [Beta Notes](BETA.md) for
 - **Secrets, variables, deploy environments and [rulesets](https://actionsmanager.io/features/rulesets.html)** managed across a project's repositories.
 - **[Managed actions](https://actionsmanager.io/features/managed-actions.html)**: a shared catalog of third-party actions and their inputs for the GUI editor.
 - **[Managed files](https://actionsmanager.io/features/managed-files.html)**: one project owns a repository file, such as CODEOWNERS, for each of its repositories, and delivers it by PR campaign.
+- **[MCP access](https://actionsmanager.io/features/mcp.html)** for Claude Code, Claude Desktop and GitHub Copilot: an AI assistant reads your projects and drift, saves workflow drafts and opens the pull requests that deploy them, with your permissions.
 - **[Build metrics](https://actionsmanager.io/features/build-metrics.html)**, **[notifications](https://actionsmanager.io/features/notifications.html)**, **[permissions](https://actionsmanager.io/features/permissions.html)** and **[backup and restore](https://actionsmanager.io/features/backup-restore.html)**.
 
 ## How it compares

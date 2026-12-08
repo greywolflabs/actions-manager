@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
 import requests
 from cryptography.fernet import Fernet, InvalidToken
@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.requests import HTTPConnection
 
 import config
 import license
@@ -93,6 +94,13 @@ LOGIN_TOKEN_PREFIXES = ("ghp_", "github_pat_")
 AUTHORIZATION_PATTERN = re.compile(r"(authorization\s*[:=]\s*)(token\s+)?[^\s,]+", re.IGNORECASE)
 SESSION_COOKIE_NAME = "actions_manager_session"
 SESSION_TTL_SECONDS = int(os.getenv("AUTH_SESSION_TTL_SECONDS", str(7 * 24 * 60 * 60)))
+SESSION_KIND_BROWSER = "browser"
+SESSION_KIND_MCP = "mcp"
+# A session from before kinds existed (#2495): a sign-in or an MCP token, which
+# can't be told apart. It works as before until it expires, but can't manage
+# MCP tokens, or an old token could mint new ones and outlive its expiry.
+SESSION_KIND_LEGACY = "legacy"
+MCP_TOKEN_ACCESS_DENIED = "MCP tokens can call only the MCP tools."
 USER_NOT_FOUND_ERROR = "User not found"
 _request_github_user: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "actions_manager_request_github_user",
@@ -600,7 +608,14 @@ def extract_session_token(request: Request) -> Optional[str]:
     return cookie_token.strip() if cookie_token else None
 
 
-def create_auth_session(username: str, db: Session) -> str:
+def create_auth_session(
+    username: str,
+    db: Session,
+    *,
+    kind: str = SESSION_KIND_BROWSER,
+    scope: Optional[str] = None,
+    label: Optional[str] = None,
+) -> str:
     """Create a new opaque login session and store only its hash server-side."""
     raw_token = secrets.token_urlsafe(32)
     db.add(
@@ -608,6 +623,9 @@ def create_auth_session(username: str, db: Session) -> str:
             token_hash=_hash_session_token(raw_token),
             github_user=username,
             expires_at=_now_utc() + timedelta(seconds=SESSION_TTL_SECONDS),
+            kind=kind,
+            scope=scope,
+            label=label,
         )
     )
     db.commit()
@@ -689,6 +707,51 @@ def _persist_login_token_if_missing(user: Account, db: Session) -> None:
         db.rollback()
 
 
+def _check_mcp_token_route(route, scope: Optional[str]) -> None:
+    """Refuse an MCP token on *route* unless it is behind an MCP tool and the
+    token's access covers it (#2495)."""
+    from mcp_server import OPERATION_ACCESS, TOKEN_ACCESS
+
+    key = getattr(route, "operation_id", None) or getattr(route, "name", None)
+    needed = OPERATION_ACCESS.get(key)
+    if needed is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=MCP_TOKEN_ACCESS_DENIED)
+    held = TOKEN_ACCESS.index(scope) if scope in TOKEN_ACCESS else -1
+    if held < TOKEN_ACCESS.index(needed):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"This MCP token has {scope or 'no'} access; this needs {needed}. "
+            "Generate a token with that access on the MCP Access page.",
+        )
+
+
+def _enforce_mcp_token_access(session: AuthSession, request: Request) -> None:
+    """Record what kind of session this is, and hold an MCP token to its routes.
+
+    The route is known only once routing has run, so a route dependency checks
+    here, and enforce_mcp_token_route (a dependency of every route) checks for
+    the middleware, which authenticates before routing.
+    """
+    request.state.session_kind = session.kind
+    request.state.session_scope = session.scope
+    route = request.scope.get("route")
+    if session.kind == SESSION_KIND_MCP and route is not None:
+        _check_mcp_token_route(route, session.scope)
+
+
+def enforce_mcp_token_route(connection: HTTPConnection) -> None:
+    """App-wide dependency: an MCP token reaches only the routes behind the MCP
+    tools, at its access level, however it is sent (#2495). A no-op for any
+    other caller."""
+    if getattr(connection.state, "session_kind", None) == SESSION_KIND_MCP:
+        _check_mcp_token_route(connection.scope.get("route"), getattr(connection.state, "session_scope", None))
+
+
+def is_mcp_token_request(request: Request) -> bool:
+    """Whether the session that authenticated *request* is an MCP token."""
+    return getattr(request.state, "session_kind", None) == SESSION_KIND_MCP
+
+
 def resolve_authenticated_user(request: Request, db: Session) -> Account:
     """
     Resolve the authenticated user from the server-issued session token.
@@ -713,6 +776,8 @@ def resolve_authenticated_user(request: Request, db: Session) -> Account:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session is invalid or expired",
         )
+
+    _enforce_mcp_token_access(session, request)
 
     claimed_user = request.headers.get("X-GitHub-User", "").strip()
     if claimed_user and claimed_user.lower() != session.github_user.lower():
@@ -789,6 +854,9 @@ def revoke_current_session(request: Request, db: Session) -> Optional[str]:
     )
     if not session:
         return None
+    if session.kind == SESSION_KIND_MCP:
+        # Sign-out is outside the MCP tools; revoking a token is done from the web app.
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=MCP_TOKEN_ACCESS_DENIED)
 
     session.revoked_at = _now_utc()
     db.commit()
@@ -1302,6 +1370,113 @@ def logout(request: Request, response: Response, db: Annotated[Session, Depends(
     revoke_current_session(request, db)
     clear_session_cookie(response, request)
     return {"logged_out": True}
+
+
+class McpTokenRequest(BaseModel):
+    access: Literal["read", "drafts", "deploy"] = "read"
+    label: Optional[str] = Field(default=None, max_length=100)
+
+
+def _require_browser_session(request: Request) -> None:
+    """MCP tokens are managed only from a web sign-in made since kinds existed.
+
+    A token of kind "mcp" is already refused by _enforce_mcp_token_access. A
+    legacy session may be an old MCP token sent as the cookie, and letting it
+    mint a replacement would make its expiry meaningless. The web app sends the
+    cookie only, so a bearer caller is refused too.
+    """
+    if _extract_bearer_token(request.headers.get("Authorization")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Manage MCP tokens from the ActionsManager web app.",
+        )
+    if getattr(request.state, "session_kind", None) != SESSION_KIND_BROWSER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign out and sign in again to manage MCP tokens.",
+        )
+
+
+def _mcp_token_info(session: AuthSession) -> dict:
+    return {
+        "id": session.id,
+        "label": session.label,
+        "access": session.scope,
+        "created_at": _as_utc(session.created_at).isoformat(),
+        "expires_at": _as_utc(session.expires_at).isoformat(),
+    }
+
+
+@router.post("/auth/mcp-token", responses=_responses(401, 403, 429))
+def create_mcp_token(
+    request: Request,
+    response: Response,
+    account: CurrentAccount,
+    db: Annotated[Session, Depends(get_db)],
+    body: Optional[McpTokenRequest] = None,
+):
+    """Issue a session token for an MCP client, returned once (#2485).
+
+    It is a session of its own, so signing out of the browser leaves it working.
+    It reaches only the MCP tools, at the access chosen here (#2495).
+    """
+    _enforce_auth_rate_limit("mcp_token", request)
+    _require_browser_session(request)
+    body = body or McpTokenRequest()
+    label = (body.label or "").strip() or None
+    token = create_auth_session(
+        account.github_user, db, kind=SESSION_KIND_MCP, scope=body.access, label=label,
+    )
+    session = db.query(AuthSession).filter(AuthSession.token_hash == _hash_session_token(token)).one()
+    response.headers["Cache-Control"] = "no-store"
+    return {"token": token, **_mcp_token_info(session)}
+
+
+@router.get("/auth/mcp-tokens", responses=_responses(401, 403))
+def list_mcp_tokens(
+    request: Request,
+    account: CurrentAccount,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """The caller's MCP tokens that still work, newest first. Never the tokens themselves."""
+    _require_browser_session(request)
+    now = _now_utc()
+    sessions = (
+        db.query(AuthSession)
+        .filter(
+            AuthSession.github_user == account.github_user,
+            AuthSession.kind == SESSION_KIND_MCP,
+            AuthSession.revoked_at.is_(None),
+        )
+        .order_by(AuthSession.created_at.desc(), AuthSession.id.desc())
+    )
+    return [_mcp_token_info(session) for session in sessions if _as_utc(session.expires_at) > now]
+
+
+@router.delete("/auth/mcp-tokens/{token_id}", responses=_responses(401, 403, 404))
+def revoke_mcp_token(
+    token_id: int,
+    request: Request,
+    account: CurrentAccount,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Revoke one of the caller's MCP tokens. Its next call is refused."""
+    _require_browser_session(request)
+    session = (
+        db.query(AuthSession)
+        .filter(
+            AuthSession.id == token_id,
+            AuthSession.github_user == account.github_user,
+            AuthSession.kind == SESSION_KIND_MCP,
+        )
+        .first()
+    )
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
+    if session.revoked_at is None:
+        session.revoked_at = _now_utc()
+        db.commit()
+    return {"revoked": True}
 
 @router.get("/api/user/{username}", responses=_responses(401, 403, 404))
 def get_user_details(username: str, request: Request, db: Annotated[Session, Depends(get_db)]):

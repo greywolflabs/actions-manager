@@ -57,8 +57,10 @@ BACKUP_FORMAT_VERSION = "1.0"
 MANIFEST_NAME = "manifest.json"
 TABLE_DIR = "tables"
 
-# Sessions are intentionally not portable across a restore.
-EXCLUDED_TABLES = frozenset({"auth_sessions"})
+# Sessions are intentionally not portable across a restore. Nor is campaign
+# progress (#2494): a restored "running" task would hold its project as if a
+# campaign were still running there.
+EXCLUDED_TABLES = frozenset({"auth_sessions", "pr_campaign_tasks", "pr_campaign_task_requests"})
 
 _KEYCHECK_CONTEXT = b"actionsmanager-backup-keycheck-v1"
 

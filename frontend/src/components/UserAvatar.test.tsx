@@ -713,6 +713,9 @@ describe('UserAvatar Component', () => {
     fireEvent.click(screen.getByText('Workspace Members'));
     expect(mockNavigate).toHaveBeenCalledWith('/workspace/members');
 
+    fireEvent.click(screen.getByText('MCP Access'));
+    expect(mockNavigate).toHaveBeenCalledWith('/account/mcp');
+
     fireEvent.click(screen.getByText('Log out'));
     expect(mockOnLogout).toHaveBeenCalled();
 

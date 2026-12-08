@@ -9,7 +9,7 @@ A FastAPI application for managing GitHub Actions workflows with features includ
 - Secrets and environment variables management
 """
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
+from fastapi import Depends, FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
@@ -17,6 +17,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from sqlalchemy.exc import OperationalError
 import auth, projects, workflows, campaign_rollback, repos, github_secrets, github_env_vars, project_deletion, rulesets, workspace_members, project_memberships, codeowners, workflow_import, custom_files, managed_files, action_usage, action_usage_pin, actions_projects, action_groups, notifications_smtp, notification_subscriptions, build_metrics, workspace_backup, setup_restore, drift_settings
 from database import engine, Base, SessionLocal
+from mcp_server import mount_mcp
 from models import Account, WorkspaceMember
 import config
 
@@ -40,6 +41,9 @@ app = FastAPI(
     docs_url=_docs_url,
     redoc_url=_redoc_url,
     openapi_url=_openapi_url,
+    # Here, not per router: a router included later (cloud.app's too) takes the
+    # app's dependencies at include time.
+    dependencies=[Depends(auth.enforce_mcp_token_route)],
 )
 
 # Write-protection middleware: enforce workspace roles on mutating API requests
@@ -266,6 +270,7 @@ app.include_router(build_metrics.router)
 app.include_router(drift_settings.router)
 app.include_router(workspace_backup.router)
 app.include_router(setup_restore.router)
+mount_mcp(app)
 
 
 @app.on_event("startup")
@@ -375,8 +380,10 @@ async def websocket_endpoint(websocket: WebSocket):
             .filter(auth.AuthSession.token_hash == auth._hash_session_token(token))
             .first()
         )
+        # An MCP token reaches only the MCP tools (#2495), never this socket.
         valid = bool(
             session
+            and session.kind != auth.SESSION_KIND_MCP
             and session.revoked_at is None
             and auth._as_utc(session.expires_at) > auth._now_utc()
         )
