@@ -313,7 +313,7 @@ def test_adopt_project_and_sync_pr_mode(_g, mock_create, db_state):
 def test_adopt_project_and_sync_pr_mode_runs_real_pipeline(_g, mock_regular, _mock_reusable, db_state):
     """Regression: adopt_project_and_sync (PR) must not 500. Unlike the mocked
     test above, this exercises the REAL create_pull_requests so the internal
-    call-site argument passing (background_tasks/db) is verified end to end,
+    call-site argument passing (payload/db) is verified end to end,
     and persists a PR only for the affected repo.
     """
     mock_regular.return_value = {

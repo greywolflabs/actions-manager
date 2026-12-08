@@ -60,6 +60,7 @@ export default defineConfig({
 						'features/rulesets',
 						'features/backup-restore',
 						'features/permissions',
+						'features/mcp',
 					],
 				},
 				{

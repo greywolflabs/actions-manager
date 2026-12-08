@@ -22,7 +22,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import quote, unquote, urlsplit
 
-from fastapi import BackgroundTasks
 
 import custom_files
 import workflows as wf
@@ -194,7 +193,7 @@ def run_campaign(db, fake, project, repos, user=USER, **selection):
         wf.create_pull_requests(
             wf.CreatePullRequestsRequest(project_name=project.project_name, project_id=project.project_id,
                                          selected_repos=list(repos), **selection),
-            BackgroundTasks(), db, github_user=user,
+            db, github_user=user,
         )
     return _prs_after(db, newest)
 

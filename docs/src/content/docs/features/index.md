@@ -19,6 +19,7 @@ ActionsManager provides a comprehensive set of tools for managing GitHub Actions
 - [Environment Rulesets](features/rulesets.html): keep one repository ruleset and apply it across a project.
 - [Backup & Restore](features/backup-restore.html): copy your installation before an upgrade and restore it if needed.
 - [Permissions](features/permissions.html): who can see a project, and who can change it.
+- [MCP Access](features/mcp.html): connect Claude or GitHub Copilot so an assistant can read your projects, save drafts and open deploy pull requests.
 
 ## Operations
 

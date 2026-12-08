@@ -12,7 +12,6 @@ import sys
 from unittest.mock import patch
 
 import pytest
-from fastapi import BackgroundTasks
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -82,7 +81,7 @@ def _restore(db, github, project) -> dict:
             wf.CreatePullRequestsRequest(project_name=project.project_name, project_id=project.project_id,
                                          selected_repos=[APP], selected_workflows=["ci"],
                                          selected_custom_file_ids=[]),
-            BackgroundTasks(), db, github_user=USER,
+            db, github_user=USER,
         )
     return answer["results"], drop
 

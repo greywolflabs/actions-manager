@@ -154,6 +154,48 @@ class AuthSession(Base):
     expires_at = Column(DateTime, nullable=False)
     revoked_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=func.now(), nullable=False)
+    # "browser" for a sign-in, "mcp" for a token from the MCP Access page (#2495),
+    # "legacy" for a row from before the column existed (the migration sets it).
+    kind = Column(String(20), nullable=False, default="browser", server_default="browser")
+    # An MCP token's access: "read", "drafts" or "deploy". NULL for a browser session.
+    scope = Column(String(20), nullable=True)
+    label = Column(String(100), nullable=True)
+
+
+class PrCampaignTask(Base):
+    """A PR campaign's progress and outcome, shared by every worker and kept
+    across restarts (#2494). Rows finish after 30 days."""
+    __tablename__ = "pr_campaign_tasks"
+
+    task_id = Column(String(36), primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    started_by = Column(String(255), nullable=False)
+    mode = Column(String(10), nullable=False)  # "async" (polled) or "sync" (answered in the request)
+    status = Column(String(20), nullable=False)  # queued, running, completed, error
+    selection = Column(Text, nullable=False)  # JSON: what the campaign delivers, to recognise a retry
+    repos = Column(Text, nullable=False, default="{}")  # JSON: per-target progress
+    results = Column(Text, nullable=False, default="{}")  # JSON: per-target outcome
+    prs_created = Column(Integer, nullable=False, default=0)
+    campaign_id = Column(Integer, nullable=True)
+    error = Column(Text, nullable=True)
+    # project_id while queued or running, NULL once finished. Unique, so the
+    # database lets one campaign run per project, whichever worker starts it.
+    active_project_id = Column(Integer, nullable=True, unique=True)
+    heartbeat_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    finished_at = Column(DateTime, nullable=True, index=True)
+
+
+class PrCampaignTaskRequest(Base):
+    """A caller's request_id for a campaign task: a retry with it joins the task (#2494)."""
+    __tablename__ = "pr_campaign_task_requests"
+    __table_args__ = (UniqueConstraint("project_id", "started_by", "request_id", name="uq_pr_campaign_task_request"),)
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(String(36), ForeignKey("pr_campaign_tasks.task_id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = Column(Integer, nullable=False)
+    started_by = Column(String(255), nullable=False)
+    request_id = Column(String(100), nullable=False)
 
 
 class Repo(Base):

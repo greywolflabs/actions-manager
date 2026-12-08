@@ -303,6 +303,48 @@ test.describe("docs screenshots", () => {
     await page.screenshot({ path: "../docs/src/content/docs/assets/screenshots/backup-restore/workspace-backup.png" });
   });
 
+  test("mcp access page", async ({ page }) => {
+    await installApiMocks(page, createMockState());
+    await seedDocsUserProfile(page);
+    const existing = {
+      id: 4,
+      label: "Copilot in VS Code",
+      access: "drafts",
+      created_at: "2026-07-22T14:03:00Z",
+      expires_at: "2026-07-29T14:03:00Z",
+    };
+    const issued = {
+      id: 5,
+      label: "Claude Code on my laptop",
+      access: "deploy",
+      created_at: "2026-07-24T09:12:00Z",
+      expires_at: "2026-07-31T09:12:00Z",
+    };
+    await page.route("**/auth/mcp-tokens", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([existing]) })
+    );
+    await page.route("**/auth/mcp-token", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        // A made-up value: the real token is shown once and never published.
+        body: JSON.stringify({ ...issued, token: "am_example_3f9c2e7a1b8d4c6e9f0a2b4c6d8e0f1a" }),
+      })
+    );
+
+    await page.goto("/account/mcp");
+    await page.getByRole("heading", { name: "MCP Access" }).waitFor({ timeout: 15000 });
+    await waitForAppHeader(page);
+    await page.getByTestId("mcp-token-row").waitFor();
+    await page.getByRole("radio", { name: /^Deploy/ }).check();
+    await page.getByLabel(/Name/).fill(issued.label);
+    await page.getByTestId("mcp-generate").click();
+    await page.getByTestId("mcp-token").waitFor();
+    await page.waitForTimeout(300);
+
+    await page.screenshot({ path: "../docs/src/content/docs/assets/screenshots/mcp/mcp-access.png", fullPage: true });
+  });
+
   test("workspace drift settings page", async ({ page }) => {
     await installApiMocks(page, createMockState());
     await seedDocsUserProfile(page);

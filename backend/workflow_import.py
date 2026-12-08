@@ -20,7 +20,7 @@ import traceback
 from datetime import datetime, timezone
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Depends, Query
+from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -920,13 +920,8 @@ def import_workflows(
                     selected_workflows=regular_names or None,
                     selected_reusable_workflows=reusable_names or None,
                 )
-                # create_pull_requests is a route function
-                # (payload, background_tasks, db, ...); called directly it needs
-                # background_tasks supplied positionally and db passed
-                # explicitly. async_mode defaults False, so BackgroundTasks()
-                # is never used.
                 pr_response = create_pull_requests(
-                    pr_payload, BackgroundTasks(), db, github_user=github_user
+                    pr_payload, db, github_user=github_user
                 )
                 pr_results = pr_response
                 # Refresh project state after PR creation

@@ -15,6 +15,7 @@ import WorkspaceMembers from "./components/WorkspaceMembers";
 import WorkspaceNotifications from "./components/WorkspaceNotifications";
 import WorkspaceBackup from "./components/WorkspaceBackup";
 import WorkspaceDriftSettings from "./components/WorkspaceDriftSettings";
+import McpAccess from "./components/McpAccess";
 import FirstBootRestore from "./components/FirstBootRestore";
 import { ThemeProvider } from "./components/ThemeContext";
 import { checkGitHubPermissions, getUserDetails, loginWithGitHubToken, logout, updateOnboardingState, OnboardingState, PermissionValidationResult, UserDetails } from "./api/user";
@@ -346,6 +347,10 @@ function App(): React.ReactElement {
                   element={<WorkspaceDriftSettingsWrapper currentUser={user || ""} userDetails={userDetails} onLogout={handleLogout} />}
                 />
                 <Route
+                  path="/account/mcp"
+                  element={<McpAccessWrapper currentUser={user || ""} userDetails={userDetails} onLogout={handleLogout} />}
+                />
+                <Route
                   path="/project/:user/actions-projects/new"
                   element={<AddActionsProjectWrapper userDetails={userDetails} onLogout={handleLogout} />}
                 />
@@ -595,6 +600,14 @@ function WorkspaceDriftSettingsWrapper({ currentUser, userDetails, onLogout }: W
   return (
     <AppShell user={currentUser} userDetails={userDetails} onLogout={onLogout}>
       <WorkspaceDriftSettings currentUserRole={userDetails?.workspace_role} />
+    </AppShell>
+  );
+}
+
+function McpAccessWrapper({ currentUser, userDetails, onLogout }: WorkspacePageProps): React.ReactElement {
+  return (
+    <AppShell user={currentUser} userDetails={userDetails} onLogout={onLogout}>
+      <McpAccess />
     </AppShell>
   );
 }
